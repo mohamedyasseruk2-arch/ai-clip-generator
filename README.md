@@ -5,10 +5,55 @@
 Paste a video link (or upload a file), let Gemini find the strongest moments, review and adjust them, then export
 vertical clips with burned-in subtitles and ready-to-post captions.
 
+**In short:** an end-to-end LLM pipeline in Python. Speech-to-text (YouTube captions or Faster-Whisper) feeds
+Gemini, which returns structured highlight candidates. Every candidate is validated against a schema and against
+the video itself before anything is rendered with FFmpeg. A Streamlit UI and a CLI share the same pipeline.
+
+```
+video link / file
+  → sources     captions, or audio only
+  → transcribe  Faster-Whisper (word timings)
+  → highlights  Gemini structured output → schema check → timestamps checked, snapped, de-overlapped, ranked
+  → render      FFmpeg cut + crop (face tracking with OpenCV) + burned-in subtitles
+  → export      clips, captions, metadata.json
+```
+
+## How it works
+
+- **Transcript:** YouTube's own captions when they exist (seconds). Otherwise the audio, not the whole video, is
+  downloaded and transcribed locally with Faster-Whisper (slow on a CPU: pick `tiny` or `base` under Advanced).
+- **Highlights:** Gemini reads the transcript and returns structured candidates. The app then checks every
+  timestamp against the video, snaps it to sentence boundaries, enforces your duration range, drops overlapping
+  clips and ranks the rest. The **score** is the average of the AI's 1–10 ratings for hook, clarity, story,
+  usefulness and payoff. It's a ranking aid, **not** a prediction of views.
+- **Rendering:** for links, yt-dlp downloads only each clip's section plus 1 s either side (about 17 MB for a
+  70-second clip, instead of 1.5 GB for a 98-minute video), with exact timing so subtitles stay in sync. If a
+  section download fails, it downloads the whole video once and reuses it. FFmpeg then cuts and crops each clip in one pass. Encoding uses Intel Quick Sync
+  (the graphics chip) when available, which keeps laptops cooler, and falls back to the CPU (libx264) otherwise. **Smart** framing finds the main face with OpenCV and centres on it; if no face is
+  found it uses a centre crop. **Fit** shows the whole frame over a blurred background.
+- **Subtitles:** generated from the transcript's word timings in short phrases, with the spoken word
+  highlighted. "Lower" keeps them above the TikTok/Reels/Shorts button and caption area.
+
+## Testing and code layout
+
+```powershell
+python -m pytest
+```
+
+95 pytest tests run in GitHub Actions on Python 3.10 and 3.12 on every push and pull request. They cover
+link parsing and captions, the LLM response validation (malformed JSON, out-of-range timestamps, overlapping
+clips), subtitle timing, campaign rule checks, the autopilot queue, and real FFmpeg renders of generated test video.
+
+Code layout: `app.py` (UI), `clipper.py` (CLI), and `clipper_core\`: `config` (settings, keys, FFmpeg
+discovery), `sources` (links, files, captions), `transcribe` (Whisper), `highlights` (Gemini and validation),
+`subtitles`, `render` (FFmpeg and framing), `jobs` (folders and metadata), `pipeline` (the steps the UI
+and CLI share), `social` (platform uploads and sign-in) and `autopilot` (watching, queue, schedule). To support another site, add it to `SUPPORTED_HOSTS` in `sources.py`.
+
 ## Quick start (Windows)
 
 ```powershell
-cd $HOME\Documents\CLIPPER
+git clone https://github.com/mohamedyasseruk2-arch/ai-clip-generator
+cd ai-clip-generator
 .\run.ps1
 ```
 
@@ -58,6 +103,34 @@ python clipper.py "https://www.twitch.tv/videos/..." --campaign example --clips 
 python clipper.py --campaigns                                # list campaign profiles
 ```
 
+### Long streams (Twitch VODs, up to 30 hours)
+
+Twitch VODs have no captions, and transcribing 10 hours on a laptop CPU takes hours. For sources longer than 90
+minutes without captions, the app first measures the audio's loudness (a few minutes), picks the loudest moments
+(about 4 per hour: laughing, yelling, hype) and transcribes only around those. The AI then reads the stream in
+one-hour parts and keeps the best clips overall. Ask for 10 or more clips on a long stream.
+
+A VOD of a stream that's still live (24/7 marathons) can be clipped too: the part recorded so far is used. Run it
+again later for the newer part.
+
+## Costs
+
+Everything runs locally and is free except Gemini. One analysis sends the transcript (a 1-hour video is roughly
+15–25k tokens), which fits comfortably in Gemini's free tier. On a paid key it costs a fraction of a cent per
+video. See https://ai.google.dev/pricing.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `ffmpeg was not found` | `winget install Gyan.FFmpeg`, then restart VS Code |
+| `GEMINI_API_KEY is not set` | see setup step 5 |
+| `The Gemini model ... isn't available` | type another model under **Advanced** (e.g. `gemini-3.8-flash`) or set `GEMINI_MODEL` |
+| `rate limit` | wait a minute; free keys allow a limited number of requests per minute |
+| `needs a signed-in account` / `private` | the video is restricted; only public videos work |
+| Very slow "Transcribing" | the video has no captions; choose Whisper `tiny` under Advanced |
+| Captions out of sync by a second | YouTube's auto captions are approximate; nudge start/end and re-render |
+
 ## Clipping campaigns (Content Rewards and similar)
 
 A **campaign profile** holds one campaign's rules. Make it once, then pick it for every video you clip for that
@@ -81,16 +154,6 @@ below)** puts the camera in the top 40% and the gameplay underneath. Set the cam
 the **📷 Camera position helper** (paste a VOD link, grab a frame, line up the red box). Optionally set a gameplay
 area to leave out the chat. Each clip is checked: if the camera box isn't on screen (IRL or full-camera parts of the
 stream), that clip follows the speaker's face instead.
-
-### Long streams (Twitch VODs, up to 30 hours)
-
-Twitch VODs have no captions, and transcribing 10 hours on a laptop CPU takes hours. For sources longer than 90
-minutes without captions, the app first measures the audio's loudness (a few minutes), picks the loudest moments
-(about 4 per hour: laughing, yelling, hype) and transcribes only around those. The AI then reads the stream in
-one-hour parts and keeps the best clips overall. Ask for 10 or more clips on a long stream.
-
-A VOD of a stream that's still live (24/7 marathons) can be clipped too: the part recorded so far is used. Run it
-again later for the newer part.
 
 ## Autopilot: clip and post automatically
 
@@ -178,50 +241,3 @@ The OAuth redirect for YouTube and TikTok is `http://127.0.0.1:8765/callback/`. 
 
 Only post clips you have the rights to (your own videos, or creators who permit clipping). Reposting other people's
 content gets copyright strikes and account bans quickly.
-
-## How it works
-
-- **Transcript:** YouTube's own captions when they exist (seconds). Otherwise the audio, not the whole video, is
-  downloaded and transcribed locally with Faster-Whisper (slow on a CPU: pick `tiny` or `base` under Advanced).
-- **Highlights:** Gemini reads the transcript and returns structured candidates. The app then checks every
-  timestamp against the video, snaps it to sentence boundaries, enforces your duration range, drops overlapping
-  clips and ranks the rest. The **score** is the average of the AI's 1–10 ratings for hook, clarity, story,
-  usefulness and payoff. It's a ranking aid, **not** a prediction of views.
-- **Rendering:** for links, yt-dlp downloads only each clip's section plus 1 s either side (about 17 MB for a
-  70-second clip, instead of 1.5 GB for a 98-minute video), with exact timing so subtitles stay in sync. If a
-  section download fails, it downloads the whole video once and reuses it. FFmpeg then cuts and crops each clip in one pass. Encoding uses Intel Quick Sync
-  (the graphics chip) when available, which keeps laptops cooler, and falls back to the CPU (libx264) otherwise. **Smart** framing finds the main face with OpenCV and centres on it; if no face is
-  found it uses a centre crop. **Fit** shows the whole frame over a blurred background.
-- **Subtitles:** generated from the transcript's word timings in short phrases, with the spoken word
-  highlighted. "Lower" keeps them above the TikTok/Reels/Shorts button and caption area.
-
-## Costs
-
-Everything runs locally and is free except Gemini. One analysis sends the transcript (a 1-hour video is roughly
-15–25k tokens), which fits comfortably in Gemini's free tier. On a paid key it costs a fraction of a cent per
-video. See https://ai.google.dev/pricing.
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| `ffmpeg was not found` | `winget install Gyan.FFmpeg`, then restart VS Code |
-| `GEMINI_API_KEY is not set` | see setup step 5 |
-| `The Gemini model ... isn't available` | type another model under **Advanced** (e.g. `gemini-3.8-flash`) or set `GEMINI_MODEL` |
-| `rate limit` | wait a minute; free keys allow a limited number of requests per minute |
-| `needs a signed-in account` / `private` | the video is restricted; only public videos work |
-| Very slow "Transcribing" | the video has no captions; choose Whisper `tiny` under Advanced |
-| Captions out of sync by a second | YouTube's auto captions are approximate; nudge start/end and re-render |
-
-## Development
-
-```powershell
-python -m pytest
-```
-
-Code layout: `app.py` (UI), `clipper.py` (CLI), and `clipper_core\`: `config` (settings, keys, FFmpeg
-discovery), `sources` (links, files, captions), `transcribe` (Whisper), `highlights` (Gemini and validation),
-`subtitles`, `render` (FFmpeg and framing), `jobs` (folders and metadata), `pipeline` (the steps the UI
-and CLI share), `social` (platform uploads and sign-in) and `autopilot` (watching, queue, schedule). To support another site, add it to `SUPPORTED_HOSTS` in `sources.py`.
-
-`backup\clipper_v1.py` is the original single-file script.
